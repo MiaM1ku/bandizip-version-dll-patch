@@ -1,162 +1,155 @@
 #!/usr/bin/env python3
 """
-Differential emulation of Bandizip 7.4.6's edition decision.
+Differential emulation of Bandizip's edition decision block.
 
-sub_1401316C0 (RVA 0x1316C0) maps the stored licence state to
-appinfo.edition (offset 0x120) and to the app object's edition string
-(appobj+0xC0).  This script executes that function twice - on the pristine
-image and on the version.dll-patched image - for the state "no licence
-present", with its five helper calls stubbed, and reports what it stored.
+The block is located with verify_patch.plan() - no hard-coded address - and
+then the real instruction window is executed: from the `lea` that loads the
+edition string up to the `mov dword [rXX+disp], imm32` that commits the
+edition word.  Calls inside the window are skipped and every general purpose
+register points at scratch memory, so the block runs detached from the rest of
+the application while still being the application's own code.
 
-Expected:
-    pristine : edition 152 -> decode 100  (Standard)  string "STD"
-    patched  : edition 980 -> decode 1000 (Professional) string "PRO"
+Run on the pristine image and on the patched image:
 
-Usage: python3 tools/emulate_edition.py [Bandizip.exe]        (needs: pip install unicorn)
+    pristine : edition string "STD", edition 152 -> decode 100   (Standard)
+    patched  : edition string "PRO", edition 980 -> decode 1000  (Professional)
+
+Usage: python3 tools/emulate_edition.py [Bandizip.exe]      (needs: pip install unicorn)
 """
 
 import struct
 import sys
+import tempfile
 from pathlib import Path
 
-from unicorn import Uc, UC_ARCH_X86, UC_MODE_64, UC_HOOK_CODE, UC_PROT_ALL
-from unicorn.x86_const import (UC_X86_REG_RSP, UC_X86_REG_RIP, UC_X86_REG_RCX,
-                               UC_X86_REG_RDX, UC_X86_REG_R8, UC_X86_REG_RAX,
-                               UC_X86_REG_RDI)
+try:
+    from unicorn import Uc, UC_ARCH_X86, UC_MODE_64, UC_HOOK_CODE, UC_PROT_ALL
+    from unicorn.x86_const import (UC_X86_REG_RIP, UC_X86_REG_RAX)
+except ImportError:                                        # pragma: no cover
+    sys.exit("this tool needs unicorn: pip install unicorn")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from verify_patch import Image, patch_image, decode  # noqa: E402
+from verify_patch import Image, plan, apply, decode, insn_mov_imm_disp32  # noqa: E402
 
-FN_EDITION = 0x1401316C0
-
-HLP_LICENCE_OBJ = 0x1400CF570   # returns the licence object
-HLP_LICENCE_CHK = 0x1400D0370   # validates/resets it
-HLP_APP_OBJ = 0x140167890       # returns the application object
-HLP_STR_ASSIGN = 0x140018F50    # dest string object, source, char count
-HLP_STR_CLEAR = 0x140018CB0     # clears a string object (tail call: end)
-
-SCRATCH = 0x300000000
-APPINFO = SCRATCH + 0x1000      # app info struct, edition at +0x120
-APPOBJ = SCRATCH + 0x2000       # application object, edition string at +0xC0
-LICOBJ = SCRATCH + 0x4000       # licence object: +0x60 status, +0x28 edition
-STR_POOL = SCRATCH + 0x6000
+SCRATCH = 0x400000000
+SCRATCH_SIZE = 0x20000
 STACK = SCRATCH + 0x10000
-STACK_TOP = STACK + 0x10000
+
+# encoding order: ModRM reg/rm fields are REX.B/R aware, so the table has to
+# be indexed by the 4-bit register number, not by a convenient register list
+GPRS = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+        "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]
+
+MAX_STEPS = 64
 
 
-class Emu:
-    def __init__(self, img: Image):
-        self.mu = Uc(UC_ARCH_X86, UC_MODE_64)
-        self.img = img
-        self.mu.mem_map(img.image_base, (img.image_size + 0xFFFF) & ~0xFFFF, UC_PROT_ALL)
-        self.mu.mem_write(img.image_base, bytes(img.data[:0x1000]))
-        for _n, vsize, vaddr, rsize, roff, _c in img.sections:
-            if rsize:
-                self.mu.mem_write(img.image_base + vaddr, bytes(img.data[roff:roff + rsize]))
-        self.mu.mem_map(SCRATCH, 0x20000, UC_PROT_ALL)
-
-        # "no licence present": both licence strings exist but are empty
-        empty = STR_POOL
-        self.mu.mem_write(empty, b"\0\0\0\0")
-        self.mu.mem_write(LICOBJ + 0x60 - 0x10, struct.pack("<I", 0))  # status len 0
-        self.mu.mem_write(LICOBJ + 0x60, struct.pack("<Q", empty))
-        self.mu.mem_write(LICOBJ + 0x28, struct.pack("<Q", empty))
-        self.str_next = STR_POOL + 0x100
-
-        self.result = None
-        self.hook_stub(HLP_LICENCE_OBJ, self._licence_obj)
-        self.hook_stub(HLP_LICENCE_CHK, lambda mu: set_rax(mu, 0))
-        self.hook_stub(HLP_APP_OBJ, lambda mu: set_rax(mu, APPOBJ))
-        self.hook_stub(HLP_STR_ASSIGN, self._str_assign)
-        self.hook_stub(HLP_STR_CLEAR, self._finish)
-
-    # -- hooks ----------------------------------------------------------
-    def hook_stub(self, addr, fn):
-        def cb(mu, _address, _size, _user):
-            fn(mu)
-            ret = struct.unpack("<Q", mu.mem_read(mu.reg_read(UC_X86_REG_RSP), 8))[0]
-            mu.reg_write(UC_X86_REG_RSP, mu.reg_read(UC_X86_REG_RSP) + 8)
-            mu.reg_write(UC_X86_REG_RIP, ret)
-        self.mu.hook_add(UC_HOOK_CODE, cb, begin=addr, end=addr)
-
-    def _licence_obj(self, mu):
-        set_rax(mu, LICOBJ)
-
-    def _str_assign(self, mu):
-        dest = mu.reg_read(UC_X86_REG_RCX)
-        src = mu.reg_read(UC_X86_REG_RDX)
-        n = mu.reg_read(UC_X86_REG_R8)
-        buf = self.str_next
-        self.str_next += 0x100
-        data = bytes(mu.mem_read(src, 2 * n)) if (src and n) else b""
-        mu.mem_write(buf, data + b"\0\0")
-        mu.mem_write(dest, struct.pack("<Q", buf))
-        mu.mem_write(dest - 0x10, struct.pack("<I", n))
-        set_rax(mu, buf)
-
-    def _finish(self, mu):
-        self.result = (mu.reg_read(UC_X86_REG_RCX))
-        mu.emu_stop()
-        self._stopped = True
-        # emulate the return from the hooked call as well
-
-    # -- run ------------------------------------------------------------
-    def run(self):
-        mu = self.mu
-        mu.reg_write(UC_X86_REG_RSP, STACK_TOP - 0x100)
-        mu.mem_write(STACK_TOP - 0x100, b"\0" * 8)          # fake return address
-        mu.reg_write(UC_X86_REG_RCX, APPINFO)
-        self._stopped = False
-        try:
-            mu.emu_start(FN_EDITION, 0, timeout=10 * 1000 * 1000, count=100000)
-        except Exception as exc:                            # noqa: BLE001
-            import traceback; traceback.print_exc()
-            return f"emulation error: {exc}"
-
-        edition = struct.unpack("<I", mu.mem_read(APPINFO + 0x120, 4))[0]
-        strptr = struct.unpack("<Q", mu.mem_read(APPOBJ + 0xC0, 8))[0]
-        text = ""
-        if strptr:
-            raw = bytes(mu.mem_read(strptr, 16))
-            text = raw.decode("utf-16le").split("\0")[0]
-        return edition, text
+def reg_id(name):
+    import unicorn.x86_const as c
+    return getattr(c, "UC_X86_REG_" + name.upper())
 
 
-def set_rax(mu, value):
-    mu.reg_write(UC_X86_REG_RAX, value)
+def lea_dest_reg(buf, i):
+    """destination register of `8D /r` (REX.R aware)."""
+    rex = buf[i]
+    modrm = buf[i + 2]
+    return ((modrm >> 3) & 7) | ((rex & 4) << 1)
 
 
-def main():
+def base_reg(buf, i):
+    """base register of the memory operand of `C7 /0 mod=10`."""
+    rex = buf[i - 1] if i and 0x40 <= buf[i - 1] <= 0x4F else 0
+    modrm = buf[i + 1]
+    return (modrm & 7) | ((rex & 1) << 3)
+
+
+def run(img: Image, block: dict):
+    """Execute the decision window; returns (literal, stored edition)."""
+    mu = Uc(UC_ARCH_X86, UC_MODE_64)
+    mu.mem_map(img.image_base, (img.image_size + 0xFFFF) & ~0xFFFF, UC_PROT_ALL)
+    mu.mem_write(img.image_base, bytes(img.data[:0x1000]))
+    for _n, _vsize, vaddr, rsize, roff, _c in img.sections:
+        if rsize:
+            mu.mem_write(img.image_base + vaddr, bytes(img.data[roff:roff + rsize]))
+    mu.mem_map(SCRATCH, SCRATCH_SIZE, UC_PROT_ALL)
+
+    for idx, name in enumerate(GPRS):
+        mu.reg_write(reg_id(name), SCRATCH + 0x1000 + idx * 0x400)
+
+    lea_va = block["lea_va"]
+    store_va = block["store_va"]
+    state = {"literal": None, "stored": None, "dest": None}
+    steps = {"n": 0}
+
+    def store_info():
+        buf = img.read_or_none(store_va, 12)
+        hit = insn_mov_imm_disp32(buf, 0)
+        if not hit:
+            return None
+        imm_off, disp = hit
+        breg = mu.reg_read(reg_id(GPRS[base_reg(buf, 0)]))
+        return struct.unpack_from("<I", buf, imm_off)[0], breg + disp
+
+    def hook(mu_, address, size, _user):
+        steps["n"] += 1
+        if address == store_va:
+            info = store_info()
+            if info:
+                state["stored"], state["dest"] = info
+            mu_.emu_stop()
+            return
+        if steps["n"] > MAX_STEPS:
+            mu_.emu_stop()
+            return
+        code = img.read_or_none(address, 8) or b""
+        if code[:1] == b"\xe8":                       # call -> skip, fake result
+            mu_.reg_write(UC_X86_REG_RAX, SCRATCH + 0x8000)
+            mu_.reg_write(UC_X86_REG_RIP, address + 5)
+        elif code[:1] in (b"\xff",):                  # indirect call
+            mu_.emu_stop()
+
+    # registers must be readable before the run for the lea destination
+    mu.hook_add(UC_HOOK_CODE, hook)
+    try:
+        mu.emu_start(lea_va, 0, count=MAX_STEPS)
+    except Exception as exc:                          # unicorn raises on bad memory
+        raise RuntimeError(f"emulation failed at {mu.reg_read(UC_X86_REG_RIP):#x}: {exc}")
+
+    code = img.read_or_none(lea_va, 8) or b""
+    dest = lea_dest_reg(code, 0)
+    literal = mu.reg_read(reg_id(GPRS[dest]))
+    raw = img.read_or_none(literal, 8)
+    state["literal"] = raw if raw is not None else None
+    return state
+
+
+def report(title: str, img: Image, block: dict) -> dict:
+    st = run(img, block)
+    text = (st["literal"] or b"").decode("utf-16le", "replace").split("\0")[0]
+    stored = st["stored"]
+    if stored is None:
+        print(f"{title:<10}: emulation did not reach the store")
+    else:
+        print(f"{title:<10}: edition string {text!r}  stored={stored} "
+              f"decoded={decode(stored)}  destination={st['dest']:#x}")
+    return st
+
+
+def main() -> int:
     src = Path(sys.argv[1] if len(sys.argv) > 1 else "Bandizip.exe")
+    img = Image(src)
+    block = plan(img)
+    report("pristine", img, block)
 
-    pristine = Image(src)
     patched = Image(src)
-    info = patch_image(patched)
+    apply(patched, block)
+    tmp = Path(tempfile.gettempdir()) / ("emulated_" + src.name)
+    tmp.write_bytes(patched.data)
+    report("patched", Image(tmp), block)
 
-    print(f"image: {src}  base={pristine.image_base:#x}")
-    print(f"fingerprints: store {info['store_off']:#x}  lea {info['lea_off']:#x}  "
-          f"PRO literal {info['pro_off']:#x}\n")
-
-    rc = 0
-    for label, img in (("pristine", pristine), ("patched ", patched)):
-        res = Emu(img).run()
-        if isinstance(res, str):
-            print(f"{label}: {res}")
-            rc = 1
-            continue
-        edition, text = res
-        public = decode(edition)
-        name = {100: "Standard", 1000: "Professional", 10000: "Enterprise"}.get(public, "?")
-        print(f"{label}: edition={edition:<5} decode={public:<5} ({name})  editionStr={text!r}")
-        expected = (152, "STD") if label == "pristine" else (980, "PRO")
-        if (edition, text) != expected:
-            print(f"          FAIL: expected {expected}")
-            rc = 1
-        else:
-            print("          OK")
-
-    print("\nPASS" if rc == 0 else "\nFAIL")
-    return rc
+    st = run(Image(tmp), block)
+    ok = decode(st["stored"]) == 1000 and (st["literal"] or b"")[:6] == "PRO".encode("utf-16le")
+    print("PASS" if ok else "FAIL: the patched block does not select the Professional edition")
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

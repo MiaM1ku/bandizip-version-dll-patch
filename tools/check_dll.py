@@ -3,11 +3,12 @@
 Structural validation of the built version.dll.  Used as the build gate
 locally (`make check`) and in CI.
 
-Checks what a proxy DLL must get right:
+Checks what an adaptive proxy DLL must get right:
   * PE32+ x86-64, Windows subsystem >= 6.0, non-zero entry point in code
   * exactly the 17 exports of the real version.dll, same ordinals
   * KERNEL32.dll as the only import, including every API the patch needs
-  * the runtime fingerprints for Bandizip 7.4.6 are present in the code
+  * the literals the runtime matcher searches for are present
+  * the edition decode masks that give the matcher its semantics are present
 
 Usage: python3 tools/check_dll.py [dist/version.dll]
 """
@@ -56,6 +57,18 @@ REQUIRED_LITERALS = {
     'wide L"PRO"': "PRO".encode("utf-16le") + b"\0\0",
     'wide L"BZPATCH_LOG"': "BZPATCH_LOG".encode("utf-16le"),
 }
+
+# the edition encoding lives in code: decode() is built from these two masks
+def has_decode_masks(data: bytes) -> bool:
+    """decode(x) = ((x & 0xD5555555) << 1) | ((x >> 1) & 0x55555555)
+
+    Optimisers like to fold the left half into (x << 1) & 0xAAAAAAAA, so accept
+    either encoding of it; the 0x55555555 half is what identifies the routine.
+    """
+    lo = (0x55555555).to_bytes(4, "little") in data
+    hi = ((0xAAAAAAAA).to_bytes(4, "little") in data
+          or (0xD5555555).to_bytes(4, "little") in data)
+    return lo and hi
 
 
 def data_dir(img, index):
@@ -143,6 +156,8 @@ def main():
 
     for label, literal in REQUIRED_LITERALS.items():
         check(f"literal present ({label})", data.count(literal) >= 1)
+
+    check("edition decode masks present", has_decode_masks(data))
 
     digest = hashlib.sha256(data).hexdigest()
     print(f"{path}: {len(data)} bytes  sha256 {digest}\n")

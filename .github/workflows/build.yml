@@ -30,7 +30,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v5
         with:
-          name: version.dll-x64-bandizip-7.4.6
+          name: version.dll-x64-bandizip
           path: dist/version.dll
           if-no-files-found: error
 
@@ -40,22 +40,28 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cat > notes.md <<'EOF'
-          version.dll for Bandizip 7.4.6 (Bandizip.exe 7.46.0.1, BuildNo 71822, x86-64).
+          version.dll for Bandizip (x86-64), adaptive edition patch.
+
+          Verified against Bandizip 7.4.6 (Bandizip.exe 7.46.0.1), 7.47 and
+          8.03 (8.3.0.1). No version data is compiled in: the DLL locates the
+          edition decision block in the image it is loaded next to.
 
           Install: copy version.dll next to Bandizip.exe.
 
           It is a proxy for the system version.dll that runs in-process before the
           EXE entry point and redirects the edition decision inside Bandizip.exe:
           the "not registered" path stores edition 980 (Professional) and the
-          edition string "PRO" instead of 152 (Standard) / "STD". Every other
-          build is left untouched, where the DLL is a transparent pass-through.
+          edition string "PRO" instead of 152 (Standard) / "STD", and the later
+          licence re-validation that would restore the Standard edition is
+          redirected as well. Any build that does not match is left untouched,
+          where the DLL is a transparent pass-through.
 
           Diagnostics: set BZPATCH_LOG=%TEMP%\bzpatch.log before starting
-          Bandizip.exe; the log reports the patch result and the edition the
-          application ended up with.
+          Bandizip.exe; the log reports what was located and patched and the
+          edition the application ended up with.
           EOF
           printf '\nArtifact: version.dll - sha256 %s\n' \
             "$(sha256sum dist/version.dll | cut -d' ' -f1)" >> notes.md
           gh release create "$GITHUB_REF_NAME" dist/version.dll \
-            --title "version.dll - Bandizip 7.4.6 edition patch $GITHUB_REF_NAME" \
+            --title "version.dll - Bandizip edition patch $GITHUB_REF_NAME" \
             --notes-file notes.md

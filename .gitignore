@@ -1,5 +1,6 @@
 # build output
 dist/
+build/
 
 # python
 __pycache__/
@@ -7,5 +8,11 @@ __pycache__/
 
 # local test leftovers (the Bandizip installation is never part of the repo)
 Bandizip.exe
+*.exe
 *.log
 *.i64
+*.id0
+*.id1
+*.id2
+*.nam
+*.til
